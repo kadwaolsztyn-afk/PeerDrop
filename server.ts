@@ -18,12 +18,19 @@ const wss = new WebSocketServer({ noServer: true });
 
 // Attach clean HTTP Upgrade listener specifically for /ws to avoid any conflict with Vite middlewares
 server.on('upgrade', (request, socket, head) => {
+  // Disable Nagle algorithm for real-time low-latency packet streaming
+  (socket as any).setNoDelay?.(true);
   const url = request.url || '';
   if (url.startsWith('/ws')) {
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
     });
   }
+});
+
+// Disable Nagle algorithm on all incoming HTTP connections
+server.on('connection', (socket) => {
+  (socket as any).setNoDelay?.(true);
 });
 
 interface PeerMetadata {
@@ -170,6 +177,15 @@ function getDeduplicatedPeersForRoom(roomId: string, excludePeerId: string, _exc
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.text({ type: ['text/plain', 'application/json'] }));
+
+// Health check and keep-alive endpoint (prevents external server sleeping and measures ping)
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok', uptime: process.uptime(), timestamp: Date.now() });
+});
+
+app.get('/api/ping', (_req, res) => {
+  res.json({ pong: true, timestamp: Date.now() });
+});
 
 // API: Get network suggestions and status
 app.get('/api/network-status', (req, res) => {
@@ -587,8 +603,21 @@ async function startServer() {
 
   if (process.env.NODE_ENV === 'production' && hasDist) {
     console.log(`Serving static production build from ${distPath}`);
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        maxAge: '1y',
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(indexPath);
     });
   } else {

@@ -9,8 +9,6 @@ interface ConnectPeerModalProps {
   onClose: () => void;
   networkName: string;
   connectionType: 'wifi' | 'ethernet';
-  pairCode?: string;
-  onPairByCode?: (code: string) => void;
 }
 
 export function ConnectPeerModal({
@@ -18,37 +16,17 @@ export function ConnectPeerModal({
   onClose,
   networkName,
   connectionType,
-  pairCode,
-  onPairByCode,
 }: ConnectPeerModalProps) {
   const [copied, setCopied] = useState(false);
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
-  const [targetPin, setTargetPin] = useState('');
-  const [pinStatus, setPinStatus] = useState<'idle' | 'pairing' | 'success' | 'error'>('idle');
-  const [pinFeedback, setPinFeedback] = useState<string>('');
 
   const displayUrl = typeof window !== 'undefined' ? getCleanPeerDropUrl() : 'https://peerdrop.app';
   const workingUrl = typeof window !== 'undefined' ? getWorkingAppUrl() : 'https://peerdrop.app';
 
-  const handleDirectPinSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (targetPin.trim() && onPairByCode) {
-      setPinStatus('pairing');
-      onPairByCode(targetPin.trim());
-      setTargetPin('');
-      setPinStatus('success');
-      setPinFeedback('Wysłano sygnał parowania PIN!');
-      setTimeout(() => {
-        setPinStatus('idle');
-        setPinFeedback('');
-      }, 4000);
-    }
-  };
-
   useEffect(() => {
     if (isOpen && workingUrl) {
       QRCode.toDataURL(workingUrl, {
-        width: 220,
+        width: 240,
         margin: 1,
         color: {
           dark: '#020617',
@@ -118,54 +96,6 @@ export function ConnectPeerModal({
               Otwórz aplikację aparatem w smartfonie lub tablecie, aby połączyć od razu.
             </span>
           </div>
-
-          {/* PIN badge */}
-          {pairCode && (
-            <div className="p-3 bg-emerald-500/10 border border-emerald-500/25 rounded-2xl text-center flex flex-col items-center justify-center gap-1">
-              <span className="text-xs text-slate-400">Twój 4-cyfrowy kod PIN:</span>
-              <span className="text-2xl font-black font-mono text-emerald-400 tracking-widest">
-                #{pairCode}
-              </span>
-            </div>
-          )}
-
-          {/* Quick PIN Connect Form */}
-          {onPairByCode && (
-            <div className="p-3.5 bg-slate-950 rounded-2xl border border-slate-800 space-y-2">
-              <label className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider block">
-                Połącz kodem PIN z drugiego urządzenia:
-              </label>
-              <form onSubmit={handleDirectPinSubmit} className="flex items-center gap-2">
-                <input
-                  type="text"
-                  maxLength={4}
-                  placeholder="Wpisz 4 cyfry PIN..."
-                  value={targetPin}
-                  onChange={(e) => setTargetPin(e.target.value)}
-                  className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 font-mono text-center tracking-widest"
-                />
-                <button
-                  type="submit"
-                  disabled={!targetPin.trim() || pinStatus === 'pairing'}
-                  className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-bold text-xs transition-colors shrink-0 shadow-md shadow-cyan-500/20 flex items-center gap-1.5 cursor-pointer"
-                >
-                  {pinStatus === 'pairing' ? (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>Łączenie...</span>
-                    </>
-                  ) : (
-                    <span>Połącz PIN</span>
-                  )}
-                </button>
-              </form>
-              {pinFeedback && (
-                <div className="text-[11px] text-cyan-300 bg-cyan-950/40 border border-cyan-800/40 rounded-lg px-2.5 py-1 text-center font-medium animate-fadeIn">
-                  {pinFeedback}
-                </div>
-              )}
-            </div>
-          )}
 
           {/* Link block */}
           <div className="space-y-1.5 text-left">

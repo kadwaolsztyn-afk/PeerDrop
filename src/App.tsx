@@ -15,7 +15,6 @@ import {
   detectLocalDeviceInfo,
   detectEnhancedDeviceInfoAsync,
   getOrCreateDeviceId,
-  generatePairCode,
   generateDeterministicLanIp,
   detectDeviceLanIp,
 } from './services/network';
@@ -162,7 +161,6 @@ export default function App() {
       autoReceive: storedAutoReceive,
       receiveSaveMode: (localStorage.getItem('peerdrop_receive_save_mode') as ReceiveSaveMode) || 'prompt',
       encryptionFingerprint: 'A49F:C81B:9E20:3DF1',
-      pairCode: generatePairCode(),
       lastSeen: Date.now()
     };
   });
@@ -327,29 +325,6 @@ export default function App() {
         });
       }
     }).catch(() => {});
-
-    // WebRTC Local candidate detection if available
-    try {
-      const pc = new RTCPeerConnection({ iceServers: [] });
-      pc.createDataChannel('discovery');
-      pc.createOffer().then((offer) => pc.setLocalDescription(offer)).catch(() => {});
-      pc.onicecandidate = (event) => {
-        if (!event || !event.candidate || !event.candidate.candidate) return;
-        const cand = event.candidate.candidate;
-        const match = cand.match(/([0-9]{1,3}(\.[0-9]{1,3}){3})/);
-        if (match && match[1] && !match[1].startsWith('127.')) {
-          const localIp = match[1];
-          setLocalPeer((prev) => ({ ...prev, ip: localIp }));
-          if (managerRef.current) {
-            managerRef.current.updateLocalPeer({ ip: localIp });
-          }
-          pc.close();
-        }
-      };
-      setTimeout(() => {
-        try { pc.close(); } catch {}
-      }, 3000);
-    } catch {}
 
     return () => {
       mgr.destroy();
@@ -907,11 +882,6 @@ export default function App() {
           onReannounce={() => {
             managerRef.current?.reannounce();
           }}
-          onPairByCode={(code) => {
-            if (managerRef.current) {
-              managerRef.current.pairByCode(code);
-            }
-          }}
         />
       </main>
 
@@ -967,12 +937,6 @@ export default function App() {
         onClose={() => setIsConnectModalOpen(false)}
         networkName={localPeer.networkName}
         connectionType={localPeer.connectionType}
-        pairCode={localPeer.pairCode}
-        onPairByCode={(code) => {
-          if (managerRef.current) {
-            managerRef.current.pairByCode(code);
-          }
-        }}
       />
 
       <PWAInstallModal

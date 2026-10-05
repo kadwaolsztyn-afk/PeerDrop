@@ -8,7 +8,6 @@ import {
   Check,
   Edit2,
   RefreshCw,
-  Hash,
   Upload,
   Wifi
 } from 'lucide-react';
@@ -24,7 +23,6 @@ interface DeviceRadarProps {
   onDropFilesOnPeer: (peer: PeerDevice, files: File[]) => void;
   onUpdateLocalName?: (newName: string) => void;
   onReannounce?: () => void;
-  onPairByCode?: (code: string) => void;
 }
 
 export function DeviceRadar({
@@ -34,13 +32,11 @@ export function DeviceRadar({
   onDropFilesOnPeer,
   onUpdateLocalName,
   onReannounce,
-  onPairByCode
 }: DeviceRadarProps) {
   const [dragOverPeerId, setDragOverPeerId] = useState<string | null>(null);
   const [isDropZoneActive, setIsDropZoneActive] = useState(false);
   const [isEditingName, setIsEditingName] = useState(false);
   const [customName, setCustomName] = useState(localPeer.name);
-  const [isPinCopied, setIsPinCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isExtractingFiles, setIsExtractingFiles] = useState(false);
   const [extractProgress, setExtractProgress] = useState<FileLoadProgress | null>(null);
@@ -156,14 +152,6 @@ export function DeviceRadar({
         setIsExtractingFiles(false);
         setExtractProgress(null);
       }, 300);
-    }
-  };
-
-  const copyPairCode = () => {
-    if (localPeer.pairCode) {
-      navigator.clipboard.writeText(localPeer.pairCode);
-      setIsPinCopied(true);
-      setTimeout(() => setIsPinCopied(false), 2000);
     }
   };
 
@@ -421,22 +409,6 @@ export function DeviceRadar({
                     </div>
                   </div>
                 </div>
-
-                {/* PIN Code badge */}
-                {localPeer.pairCode && (
-                  <button
-                    onClick={copyPairCode}
-                    className="flex sm:flex-col items-center sm:items-end justify-between sm:justify-center hover:opacity-80 transition-opacity shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-800/80 sm:border-none w-full sm:w-auto cursor-pointer"
-                    title="Kliknij, aby skopiować swój 4-cyfrowy PIN"
-                  >
-                    <span className="text-[10px] uppercase tracking-wider text-slate-400 font-medium">Twój PIN</span>
-                    <div className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono text-xs font-bold">
-                      <Hash className="w-3 h-3" />
-                      <span>{localPeer.pairCode}</span>
-                      {isPinCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-2.5 h-2.5 text-slate-400" />}
-                    </div>
-                  </button>
-                )}
               </div>
             </div>
           </div>
@@ -515,11 +487,6 @@ export function DeviceRadar({
                         <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 font-mono text-cyan-300">
                           {peer.ip}
                         </span>
-                        {peer.pairCode && (
-                          <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 font-mono text-emerald-400">
-                            PIN: #{peer.pairCode}
-                          </span>
-                        )}
                       </div>
                     </div>
 

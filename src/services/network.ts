@@ -536,6 +536,8 @@ export class PeerDropManager {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private peerMissedPolls: Map<string, number> = new Map();
   private isDestroyed = false;
+  private reconnectAttempts = 0;
+  private pollIntervalMs = 350;
 
   constructor(initialPeer: PeerDevice, callbacks: NetworkEventCallback) {
     this.localPeer = initialPeer;
@@ -676,9 +678,12 @@ export class PeerDropManager {
       this.ws = new WebSocket(wsUrl);
 
       this.ws.onopen = () => {
+        this.reconnectAttempts = 0;
         this.callbacks.onConnectionStatusChange('connected');
         this.joinWebSocketRoom();
         this.startWebSocketPing();
+        // Since WebSocket is alive and pushing instantly, back off HTTP polling to conserve resources
+        this.setHttpPollRate(2500);
       };
 
       this.ws.onmessage = (event) => {
@@ -693,10 +698,13 @@ export class PeerDropManager {
       this.ws.onclose = () => {
         if (this.isDestroyed) return;
         this.stopWebSocketPing();
-        // Automatic reconnection attempt
+        // Fast adaptive reconnection: 200ms initial retry, up to 2000ms max
+        const delay = Math.min(200 * Math.pow(1.4, this.reconnectAttempts++), 2000);
         setTimeout(() => {
           if (!this.isDestroyed) this.initWebSocket();
-        }, 2000);
+        }, delay);
+        // Switch HTTP polling to fast recovery mode (350ms) while WS is reconnecting
+        this.setHttpPollRate(350);
       };
 
       this.ws.onerror = () => {
@@ -705,6 +713,13 @@ export class PeerDropManager {
     } catch {
       // Continue with HTTP polling fallback
     }
+  }
+
+  private setHttpPollRate(intervalMs: number) {
+    if (this.pollIntervalMs === intervalMs && this.pollTimer) return;
+    this.pollIntervalMs = intervalMs;
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollTimer = setInterval(() => this.pollHttpServer(), intervalMs);
   }
 
   private startWebSocketPing() {
@@ -769,13 +784,15 @@ export class PeerDropManager {
 
   private startHttpPolling() {
     if (this.pollTimer) clearInterval(this.pollTimer);
-    // Rapid discovery interval: 1000ms for swift peer detection
-    this.pollTimer = setInterval(() => this.pollHttpServer(), 1000);
+    // Fast initial discovery interval: 350ms until WebSocket is established
+    this.pollIntervalMs = 350;
+    this.pollTimer = setInterval(() => this.pollHttpServer(), this.pollIntervalMs);
     // Immediate initial join
     this.joinHttpRoom();
-    // Fast initial discovery bursts (100ms, 300ms, 700ms) for near-instant peer appearance
-    setTimeout(() => { if (!this.isDestroyed) this.joinHttpRoom(); }, 100);
-    setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 300);
+    // Fast initial discovery bursts (50ms, 150ms, 350ms, 700ms) for near-instant peer appearance
+    setTimeout(() => { if (!this.isDestroyed) this.joinHttpRoom(); }, 50);
+    setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 150);
+    setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 350);
     setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 700);
   }
 
@@ -959,14 +976,20 @@ export class PeerDropManager {
           { urls: 'stun:stun.l.google.com:19302' },
           { urls: 'stun:stun1.l.google.com:19302' },
           { urls: 'stun:stun2.l.google.com:19302' },
-          { urls: 'stun:stun.cloudflare.com:3478' }
-        ]
+          { urls: 'stun:stun.cloudflare.com:3478' },
+          { urls: 'stun:stun.services.mozilla.com:3478' },
+          { urls: 'stun:stun.nextcloud.com:443' },
+          { urls: 'stun:openrelay.metered.ca:80' },
+        ],
+        iceCandidatePoolSize: 6,
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
       });
 
       this.peerConnections.set(peerId, pc);
 
       pc.onicecandidate = (event) => {
-        if (event.candidate) {
+        if (event.candidate && event.candidate.candidate) {
           this.sendSignal(peerId, { candidate: event.candidate });
         }
       };
@@ -1105,10 +1128,12 @@ export class PeerDropManager {
         // Flush any ICE candidates received before remoteDescription was set
         const queued = this.pendingCandidates.get(fromPeerId) || [];
         for (const cand of queued) {
-          try {
-            await pc.addIceCandidate(new RTCIceCandidate(cand));
-          } catch {
-            // Ignore
+          if (cand && cand.candidate) {
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(cand));
+            } catch {
+              // Ignore
+            }
           }
         }
         this.pendingCandidates.delete(fromPeerId);
@@ -1119,13 +1144,15 @@ export class PeerDropManager {
           this.sendSignal(fromPeerId, { sdp: pc.localDescription });
         }
       } else if (data.candidate) {
-        if (pc.remoteDescription && pc.remoteDescription.type) {
-          await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
-        } else {
-          // Buffer candidate until remote description arrives
-          const list = this.pendingCandidates.get(fromPeerId) || [];
-          list.push(data.candidate);
-          this.pendingCandidates.set(fromPeerId, list);
+        if (data.candidate.candidate) {
+          if (pc.remoteDescription && pc.remoteDescription.type) {
+            await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+          } else {
+            // Buffer candidate until remote description arrives
+            const list = this.pendingCandidates.get(fromPeerId) || [];
+            list.push(data.candidate);
+            this.pendingCandidates.set(fromPeerId, list);
+          }
         }
       }
     } catch (err) {
@@ -1431,7 +1458,7 @@ export class PeerDropManager {
     };
     onProgress(initialTransfer);
 
-    // If DataChannel is still connecting, wait briefly up to 1200ms for it to become ready
+    // If DataChannel is still connecting, wait briefly up to 350ms for it to become ready
     let dataChannel = this.dataChannels.get(peerId);
     if (dataChannel && dataChannel.readyState === 'connecting') {
       await new Promise<void>((resolve) => {
@@ -1439,8 +1466,8 @@ export class PeerDropManager {
           if (dataChannel?.readyState === 'open' || dataChannel?.readyState === 'closed') {
             done();
           }
-        }, 30);
-        const timeout = setTimeout(done, 1200);
+        }, 20);
+        const timeout = setTimeout(done, 350);
         function done() {
           clearInterval(interval);
           clearTimeout(timeout);
@@ -1503,15 +1530,17 @@ export class PeerDropManager {
         // If dataChannel is closed or absent, attempt quick reconnect check
         if (!dc || dc.readyState !== 'open') {
           const peer = this.peers.get(peerId);
-          if (peer) {
+          if (peer && !this.peerConnections.has(peerId)) {
             this.setupWebRTCPeer(peerId, true);
           }
-          // Brief wait for channel readiness
-          const waitStart = Date.now();
-          while (Date.now() - waitStart < 800) {
-            dc = this.dataChannels.get(peerId);
-            if (dc && dc.readyState === 'open') break;
-            await new Promise((r) => setTimeout(r, 40));
+          // Only on the very first chunk allow a swift 120ms window for the channel to flip open
+          if (chunkIndex === 0) {
+            const waitStart = Date.now();
+            while (Date.now() - waitStart < 120) {
+              dc = this.dataChannels.get(peerId);
+              if (dc && dc.readyState === 'open') break;
+              await new Promise((r) => setTimeout(r, 20));
+            }
           }
         }
 
