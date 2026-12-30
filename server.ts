@@ -13,7 +13,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
+
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
 const wss = new WebSocketServer({ noServer: true });
 
 // Attach clean HTTP Upgrade listener specifically for /ws to avoid any conflict with Vite middlewares
@@ -92,25 +97,42 @@ function getLocalNetworkInfo() {
   return addresses;
 }
 
+function queuePendingMessage(entry: PeerEntry, message: any) {
+  // Avoid stacking duplicate peer-joined notifications for the same peer while polling
+  if (message?.type === 'peer-joined' && message?.peer?.id) {
+    const alreadyQueued = entry.pendingMessages.some(
+      (m) => m?.type === 'peer-joined' && m?.peer?.id === message.peer.id
+    );
+    if (alreadyQueued) {
+      return;
+    }
+  }
+  entry.pendingMessages.push(message);
+  if (entry.pendingMessages.length > 3000) {
+    entry.pendingMessages.shift(); // keep queue bounded
+  }
+}
+
 // Deliver message to peer via WebSocket if available, else queue for HTTP poll
 function deliverMessage(toPeerId: string, message: any) {
   const entry = registry.get(toPeerId);
   if (!entry) return;
 
-  if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+  if (entry.ws && entry.ws.readyState === WebSocket.OPEN && (entry.ws as any).isAlive !== false) {
     try {
-      entry.ws.send(JSON.stringify(message));
+      const payload = JSON.stringify(message);
+      entry.ws.send(payload, (err) => {
+        if (err) {
+          queuePendingMessage(entry, message);
+        }
+      });
       return;
     } catch {
       // Failed to send via ws, queue it
     }
   }
 
-  // Queue message for HTTP polling
-  entry.pendingMessages.push(message);
-  if (entry.pendingMessages.length > 3000) {
-    entry.pendingMessages.shift(); // keep queue bounded
-  }
+  queuePendingMessage(entry, message);
 }
 
 // Broadcast message to all other peers in a room
@@ -177,6 +199,15 @@ function getDeduplicatedPeersForRoom(roomId: string, excludePeerId: string, _exc
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.text({ type: ['text/plain', 'application/json'] }));
+
+// Disable HTTP caching and reverse-proxy buffering on all API signaling/discovery routes
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('X-Accel-Buffering', 'no');
+  next();
+});
 
 // Health check and keep-alive endpoint (prevents external server sleeping and measures ping)
 app.get('/api/health', (_req, res) => {
@@ -389,26 +420,35 @@ app.post('/api/peers/pair', (req, res) => {
   return res.status(404).json({ error: 'Pair code not found' });
 });
 
-// REST Fallback: Peer leaving
-app.post('/api/peers/leave', (req, res) => {
-  const { peerId } = req.body;
-  if (peerId && registry.has(peerId)) {
-    const entry = registry.get(peerId);
-    registry.delete(peerId);
-    if (entry) {
-      broadcastToRoom(entry.roomId, peerId, {
-        type: 'peer-left',
-        peerId
-      });
+// Server-side WebSocket heartbeat to detect silently dropped proxy/mobile sockets immediately
+setInterval(() => {
+  for (const client of wss.clients) {
+    if ((client as any).isAlive === false) {
+      try {
+        client.terminate();
+      } catch {}
+      continue;
     }
+    (client as any).isAlive = false;
+    try {
+      client.ping();
+    } catch {}
   }
-  res.json({ status: 'ok' });
-});
+}, 10000);
 
 // WebSocket Signaling & Discovery Handler
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   const clientIp = getClientIp(req);
   let currentPeerId: string | null = null;
+  (ws as any).isAlive = true;
+
+  ws.on('pong', () => {
+    (ws as any).isAlive = true;
+    if (currentPeerId) {
+      const entry = registry.get(currentPeerId);
+      if (entry) entry.lastSeen = Date.now();
+    }
+  });
 
   // Send real network info and client WAN IP
   try {
@@ -423,6 +463,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   }
 
   ws.on('message', (rawMessage: string | Buffer) => {
+    (ws as any).isAlive = true;
     try {
       const msg = JSON.parse(rawMessage.toString());
 
@@ -441,14 +482,19 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
         cleanDuplicatesForPeer(peer, peer.id, targetRoom);
 
         const existing = registry.get(peer.id);
-        const pendingMessages = existing ? existing.pendingMessages : [];
+        if (existing && existing.ws && existing.ws !== ws) {
+          try {
+            existing.ws.terminate();
+          } catch {}
+        }
+        const pendingMessages = existing ? [...existing.pendingMessages] : [];
 
         registry.set(peer.id, {
           peer,
           roomId: targetRoom,
           ws,
           lastSeen: Date.now(),
-          pendingMessages
+          pendingMessages: []
         });
 
         // Send existing clean, deduplicated peers in this room
@@ -458,6 +504,18 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           type: 'room-peers',
           peers: roomPeers
         }));
+
+        // Immediately flush any queued signaling or discovery messages over the newly active WS
+        if (pendingMessages.length > 0) {
+          for (const pendingMsg of pendingMessages) {
+            try {
+              ws.send(JSON.stringify(pendingMsg));
+            } catch {
+              const entry = registry.get(peer.id);
+              if (entry) entry.pendingMessages.push(pendingMsg);
+            }
+          }
+        }
 
         // Notify other peers in this room
         broadcastToRoom(targetRoom, peer.id, {
@@ -576,16 +634,18 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   ws.on('close', () => {
     if (currentPeerId) {
       const entry = registry.get(currentPeerId);
-      if (entry) {
+      // Only clear entry.ws if this closing socket is still the active socket for this peer
+      if (entry && entry.ws === ws) {
         entry.ws = null;
         // Fast 6-second departure timer so dead tabs don't linger on radar
+        const closingPeerId = currentPeerId;
         setTimeout(() => {
-          const check = registry.get(currentPeerId!);
+          const check = registry.get(closingPeerId);
           if (check && (!check.ws || check.ws.readyState !== WebSocket.OPEN) && Date.now() - check.lastSeen > 6000) {
-            registry.delete(currentPeerId!);
-            broadcastToRoom(check.roomId, currentPeerId!, {
+            registry.delete(closingPeerId);
+            broadcastToRoom(check.roomId, closingPeerId, {
               type: 'peer-left',
-              peerId: currentPeerId!
+              peerId: closingPeerId
             });
           }
         }, 6000);

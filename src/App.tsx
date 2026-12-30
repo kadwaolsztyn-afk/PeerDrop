@@ -275,20 +275,15 @@ export default function App() {
     const networkFromUrl = urlParams.get('room') || localPeer.networkName;
     mgr.setNetwork(localPeer.connectionType, networkFromUrl, 'peerdrop-lan-secure');
 
-    // Actively probe for real host LAN IP via WebRTC
+    // Actively probe for real host LAN IP via WebRTC without redundant updates if unchanged
     detectDeviceLanIp(localPeer.id).then((realIp) => {
-      if (realIp && realIp !== '127.0.0.1') {
+      if (realIp && realIp !== '127.0.0.1' && realIp !== localPeer.ip) {
         setLocalPeer((prev) => ({ ...prev, ip: realIp }));
         if (managerRef.current) {
           managerRef.current.updateLocalPeer({ ip: realIp });
         }
       }
     });
-
-    // Fetch network context from server without overriding device's unique LAN IP
-    fetch('/api/network-status')
-      .then((res) => res.json())
-      .catch(() => {});
 
     // Real hardware model detection using User-Agent Client Hints (Chrome, Edge, Samsung Internet, Opera)
     detectEnhancedDeviceInfoAsync().then((enhanced) => {

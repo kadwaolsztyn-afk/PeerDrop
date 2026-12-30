@@ -402,11 +402,29 @@ export async function detectDeviceLanIp(deviceId: string): Promise<string> {
           try { pc.close(); } catch {}
           resolve(fallbackIp);
         }
-      }, 700);
+      }, 350);
+
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === 'complete' && !resolved) {
+          resolved = true;
+          clearTimeout(timer);
+          try { pc.close(); } catch {}
+          resolve(fallbackIp);
+        }
+      };
 
       pc.onicecandidate = (event) => {
-        if (!event || !event.candidate || !event.candidate.candidate) return;
+        if (!event || !event.candidate) {
+          if (!resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            try { pc.close(); } catch {}
+            resolve(fallbackIp);
+          }
+          return;
+        }
         const cand = event.candidate.candidate;
+        if (!cand) return;
         // Search for private IPv4: 192.168.x.x, 10.x.x.x, 172.16-31.x.x
         const match = cand.match(/\b(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/);
         if (match && match[1]) {
@@ -531,13 +549,21 @@ export class PeerDropManager {
     }
   }
 
-  // Timers for polling and heartbeats
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  // Timers and concurrency guards for non-blocking polling and heartbeats
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private wsConnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private peerMissedPolls: Map<string, number> = new Map();
   private isDestroyed = false;
   private reconnectAttempts = 0;
-  private pollIntervalMs = 350;
+  private pollIntervalMs = 300;
+  private isPollingInFlight = false;
+  private isJoinInFlight = false;
+  private pendingHttpRejoin = false;
+  private hasStartedDiscovery = false;
+  private lastPongAt = Date.now();
+  private lastSuccessfulHttpAt = 0;
 
   constructor(initialPeer: PeerDevice, callbacks: NetworkEventCallback) {
     this.localPeer = initialPeer;
@@ -551,11 +577,16 @@ export class PeerDropManager {
       // BroadcastChannel unsupported fallback
     }
 
-    // Connect WebSocket
+    // Start WebSocket immediately at t=0
     this.initWebSocket();
 
-    // Start redundant HTTP polling discovery fallback
-    this.startHttpPolling();
+    // Defer HTTP polling by one microtask so synchronous setNetwork() sets the exact room before joining
+    queueMicrotask(() => {
+      if (!this.isDestroyed && !this.hasStartedDiscovery) {
+        this.hasStartedDiscovery = true;
+        this.startHttpPolling();
+      }
+    });
 
     // Setup visibility, online and fast-departure listeners
     if (typeof window !== 'undefined') {
@@ -563,6 +594,7 @@ export class PeerDropManager {
       window.addEventListener('focus', this.handleVisibilityChange);
       window.addEventListener('online', this.handleOnline);
       window.addEventListener('beforeunload', this.handleBeforeUnload);
+      window.addEventListener('pagehide', this.handleBeforeUnload);
     }
   }
 
@@ -594,13 +626,16 @@ export class PeerDropManager {
   public updateLocalPeer(updates: Partial<PeerDevice>) {
     this.localPeer = { ...this.localPeer, ...updates };
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        type: 'update-peer',
-        peer: this.localPeer
-      }));
+      try {
+        this.ws.send(JSON.stringify({
+          type: 'update-peer',
+          peer: this.localPeer
+        }));
+      } catch {}
+    } else {
+      // Only fire extra HTTP join if WS isn't open
+      this.joinHttpRoom();
     }
-    // Also update via HTTP
-    this.joinHttpRoom();
 
     this.broadcastMessage({
       type: 'peer-announce',
@@ -638,20 +673,18 @@ export class PeerDropManager {
       this.activeRoomId = 'default_lan_mesh';
     }
 
-    // Derive Master AES-256-GCM encryption key with unified domain salt
-    this.cryptoKey = await deriveKeyFromSecret(password || 'peerdrop-lan-secure', 'peerdrop_salt_v1');
-    const fingerprint = await generateFingerprint(this.cryptoKey);
-
     this.localPeer.connectionType = type;
     this.localPeer.networkName = ssidOrName || (type === 'wifi' ? 'Sieć Wi-Fi' : 'Kabel LAN Ethernet');
     this.localPeer.linkSpeed = type === 'wifi' ? 'Wi-Fi 6 (866 Mb/s)' : '1000 Mb/s (Gigabit LAN)';
-    this.localPeer.encryptionFingerprint = fingerprint;
 
-    // Join room over WebSocket
+    // Join discovery immediately without waiting for slow PBKDF2 key derivation!
     this.joinWebSocketRoom();
-
-    // Join room over HTTP REST fallback
-    this.joinHttpRoom();
+    if (!this.hasStartedDiscovery) {
+      this.hasStartedDiscovery = true;
+      this.startHttpPolling();
+    } else {
+      this.joinHttpRoom();
+    }
 
     // Broadcast over BroadcastChannel to other tabs
     this.broadcastMessage({
@@ -661,6 +694,22 @@ export class PeerDropManager {
     });
 
     this.triggerPeersUpdate();
+
+    // Derive Master AES-256-GCM encryption key in background, then sync fingerprint quietly
+    this.cryptoKey = await deriveKeyFromSecret(password || 'peerdrop-lan-secure', 'peerdrop_salt_v1');
+    const fingerprint = await generateFingerprint(this.cryptoKey);
+    if (this.localPeer.encryptionFingerprint !== fingerprint) {
+      this.localPeer.encryptionFingerprint = fingerprint;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({
+            type: 'update-peer',
+            peer: this.localPeer
+          }));
+        } catch {}
+      }
+      this.triggerPeersUpdate();
+    }
   }
 
   private initWebSocket() {
@@ -669,24 +718,50 @@ export class PeerDropManager {
       return;
     }
 
-    this.callbacks.onConnectionStatusChange('connecting');
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+
+    if (Date.now() - this.lastSuccessfulHttpAt > 10000) {
+      this.callbacks.onConnectionStatusChange('connecting');
+    }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
 
     try {
-      this.ws = new WebSocket(wsUrl);
+      const wsInstance = new WebSocket(wsUrl);
+      this.ws = wsInstance;
 
-      this.ws.onopen = () => {
+      // Guard against WebSocket handshake hanging indefinitely on proxies / mobile networks
+      if (this.wsConnectTimer) clearTimeout(this.wsConnectTimer);
+      this.wsConnectTimer = setTimeout(() => {
+        if (this.ws === wsInstance && wsInstance.readyState === WebSocket.CONNECTING) {
+          try {
+            wsInstance.close();
+          } catch {}
+        }
+      }, 4500);
+
+      wsInstance.onopen = () => {
+        if (this.ws !== wsInstance || this.isDestroyed) return;
+        if (this.wsConnectTimer) {
+          clearTimeout(this.wsConnectTimer);
+          this.wsConnectTimer = null;
+        }
         this.reconnectAttempts = 0;
+        this.lastPongAt = Date.now();
         this.callbacks.onConnectionStatusChange('connected');
         this.joinWebSocketRoom();
         this.startWebSocketPing();
-        // Since WebSocket is alive and pushing instantly, back off HTTP polling to conserve resources
-        this.setHttpPollRate(2500);
+        // WebSocket is live and verified; back off HTTP polling to lightweight backup
+        this.setHttpPollRate(3500);
       };
 
-      this.ws.onmessage = (event) => {
+      wsInstance.onmessage = (event) => {
+        if (this.ws !== wsInstance) return;
+        this.lastPongAt = Date.now();
         try {
           const msg = JSON.parse(event.data);
           this.handleServerMessage(msg);
@@ -695,40 +770,78 @@ export class PeerDropManager {
         }
       };
 
-      this.ws.onclose = () => {
-        if (this.isDestroyed) return;
+      wsInstance.onclose = () => {
+        if (this.wsConnectTimer) {
+          clearTimeout(this.wsConnectTimer);
+          this.wsConnectTimer = null;
+        }
+        if (this.ws !== wsInstance) return;
+        this.ws = null;
         this.stopWebSocketPing();
-        // Fast adaptive reconnection: 200ms initial retry, up to 2000ms max
-        const delay = Math.min(200 * Math.pow(1.4, this.reconnectAttempts++), 2000);
-        setTimeout(() => {
+        if (this.isDestroyed) return;
+
+        // Fast adaptive reconnection: 250ms initial retry, up to 2000ms max
+        const delay = Math.min(250 * Math.pow(1.4, this.reconnectAttempts++), 2000);
+        this.wsReconnectTimer = setTimeout(() => {
           if (!this.isDestroyed) this.initWebSocket();
         }, delay);
-        // Switch HTTP polling to fast recovery mode (350ms) while WS is reconnecting
-        this.setHttpPollRate(350);
+
+        // Switch HTTP polling immediately to fast non-overlapping mode (300ms) while WS reconnects
+        this.setHttpPollRate(300);
+        this.pollHttpServer();
       };
 
-      this.ws.onerror = () => {
-        this.stopWebSocketPing();
+      wsInstance.onerror = () => {
+        // onclose will handle cleanup and reconnect
       };
     } catch {
-      // Continue with HTTP polling fallback
+      this.setHttpPollRate(300);
     }
   }
 
   private setHttpPollRate(intervalMs: number) {
-    if (this.pollIntervalMs === intervalMs && this.pollTimer) return;
     this.pollIntervalMs = intervalMs;
-    if (this.pollTimer) clearInterval(this.pollTimer);
-    this.pollTimer = setInterval(() => this.pollHttpServer(), intervalMs);
+    this.scheduleNextPoll(intervalMs);
+  }
+
+  private scheduleNextPoll(delayMs?: number) {
+    if (this.isDestroyed) return;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    const wait = typeof delayMs === 'number' ? delayMs : this.pollIntervalMs;
+    this.pollTimer = setTimeout(async () => {
+      if (this.isDestroyed) return;
+      await this.pollHttpServer();
+      if (!this.isDestroyed) {
+        this.scheduleNextPoll(this.pollIntervalMs);
+      }
+    }, wait);
   }
 
   private startWebSocketPing() {
     this.stopWebSocketPing();
+    this.lastPongAt = Date.now();
     this.pingTimer = setInterval(() => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'ping' }));
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+      // Detect silently dead half-open WebSocket connections quickly (10s without pong/message)
+      if (Date.now() - this.lastPongAt > 10000) {
+        try {
+          this.ws.close();
+        } catch {}
+        return;
       }
-    }, 5000);
+
+      try {
+        this.ws.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        try {
+          this.ws.close();
+        } catch {}
+      }
+    }, 4000);
   }
 
   private stopWebSocketPing() {
@@ -740,28 +853,46 @@ export class PeerDropManager {
 
   private joinWebSocketRoom() {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        type: 'join',
-        roomId: this.activeRoomId,
-        peer: this.localPeer
-      }));
+      try {
+        this.ws.send(JSON.stringify({
+          type: 'join',
+          roomId: this.activeRoomId,
+          peer: this.localPeer
+        }));
+      } catch {}
     }
   }
 
-  // HTTP REST Discovery Fallback
+  // HTTP REST Discovery Fallback (coalesced & timeout-guarded so WWW never saturates browser socket pool)
   private async joinHttpRoom() {
+    if (this.isDestroyed) return;
+    if (this.isJoinInFlight) {
+      this.pendingHttpRejoin = true;
+      return;
+    }
+
+    this.isJoinInFlight = true;
+    const abortCtrl = new AbortController();
+    const timeoutId = setTimeout(() => abortCtrl.abort(), 12000);
+
     try {
       const res = await fetch('/api/peers/join', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-cache'
+        },
+        signal: abortCtrl.signal,
         body: JSON.stringify({
           roomId: this.activeRoomId,
           peer: this.localPeer
         })
       });
       if (res.ok) {
-        const data = await res.json();
+        this.lastSuccessfulHttpAt = Date.now();
         this.callbacks.onConnectionStatusChange('connected');
+        const data = await res.json();
         if (data.assignedIp && (!this.localPeer.ip || this.localPeer.ip === '127.0.0.1' || this.localPeer.ip === 'Sprawdzanie IP...')) {
           this.localPeer.ip = data.assignedIp;
           this.triggerPeersUpdate();
@@ -770,6 +901,7 @@ export class PeerDropManager {
           let updated = false;
           for (const p of data.peers) {
             if (this.upsertPeer(p)) {
+              this.peerMissedPolls.set(p.id, 0);
               this.setupWebRTCPeer(p.id, true);
               updated = true;
             }
@@ -778,37 +910,49 @@ export class PeerDropManager {
         }
       }
     } catch {
-      // Ignored
+      // Ignored; sequential poll loop will retry cleanly
+    } finally {
+      clearTimeout(timeoutId);
+      this.isJoinInFlight = false;
+      if (this.pendingHttpRejoin && !this.isDestroyed) {
+        this.pendingHttpRejoin = false;
+        this.joinHttpRoom();
+      }
     }
   }
 
   private startHttpPolling() {
-    if (this.pollTimer) clearInterval(this.pollTimer);
-    // Fast initial discovery interval: 350ms until WebSocket is established
-    this.pollIntervalMs = 350;
-    this.pollTimer = setInterval(() => this.pollHttpServer(), this.pollIntervalMs);
-    // Immediate initial join
+    if (this.isDestroyed) return;
+    const isWsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+    this.pollIntervalMs = isWsOpen ? 3500 : 300;
+    // Single clean initial join + sequential non-overlapping poll chain
     this.joinHttpRoom();
-    // Fast initial discovery bursts (50ms, 150ms, 350ms, 700ms) for near-instant peer appearance
-    setTimeout(() => { if (!this.isDestroyed) this.joinHttpRoom(); }, 50);
-    setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 150);
-    setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 350);
-    setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 700);
+    this.scheduleNextPoll(250);
   }
 
   private async pollHttpServer() {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || this.isPollingInFlight) return;
+
+    this.isPollingInFlight = true;
+    const abortCtrl = new AbortController();
+    const timeoutId = setTimeout(() => abortCtrl.abort(), 7000);
+
     try {
-      const url = `/api/peers/poll?peerId=${encodeURIComponent(this.localPeer.id)}&roomId=${encodeURIComponent(this.activeRoomId)}`;
-      const res = await fetch(url);
+      const url = `/api/peers/poll?peerId=${encodeURIComponent(this.localPeer.id)}&roomId=${encodeURIComponent(this.activeRoomId)}&_t=${Date.now()}`;
+      const res = await fetch(url, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' },
+        signal: abortCtrl.signal
+      });
       if (!res.ok) return;
 
       const data = await res.json();
       if (data.status === 'not_registered') {
-        // Automatically join so server knows us, but continue to process peers immediately
+        // Automatically join so server knows us, while still processing returned peers immediately
         this.joinHttpRoom();
       }
 
+      this.lastSuccessfulHttpAt = Date.now();
       this.callbacks.onConnectionStatusChange('connected');
 
       // Process received messages (from fallback HTTP delivery)
@@ -831,7 +975,7 @@ export class PeerDropManager {
           }
         }
 
-        // Clean up departed peers (10 missed polls = ~10s buffer against lock/sleep/lag)
+        // Clean up departed peers (10 missed polls buffer against lock/sleep/lag)
         for (const id of Array.from(this.peers.keys())) {
           if (!activeIds.has(id)) {
             const misses = (this.peerMissedPolls.get(id) || 0) + 1;
@@ -850,15 +994,34 @@ export class PeerDropManager {
         }
       }
     } catch {
-      // Ignored
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        if (Date.now() - this.lastSuccessfulHttpAt > 15000) {
+          this.callbacks.onConnectionStatusChange('connecting');
+        }
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      this.isPollingInFlight = false;
     }
   }
 
   public reannounce() {
-    // If WS disconnected or closing, actively reconnect
-    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+    if (this.isDestroyed) return;
+
+    // If WS disconnected, closing, or silently stale, actively reconnect
+    const isWsHealthy =
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN &&
+      Date.now() - this.lastPongAt <= 10000;
+
+    if (!isWsHealthy) {
+      if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+        try {
+          this.ws.close();
+        } catch {}
+      }
       this.initWebSocket();
-    } else if (this.ws.readyState === WebSocket.OPEN) {
+    } else {
       this.joinWebSocketRoom();
     }
 
@@ -869,7 +1032,6 @@ export class PeerDropManager {
       roomId: this.activeRoomId
     });
     this.pollHttpServer();
-    setTimeout(() => { if (!this.isDestroyed) this.pollHttpServer(); }, 300);
   }
 
   private handleServerMessage(msg: Record<string, any>) {
@@ -968,20 +1130,28 @@ export class PeerDropManager {
 
   // WebRTC P2P direct DataChannel setup for maximum LAN throughput
   private async setupWebRTCPeer(peerId: string, _isInitiatorHint?: boolean) {
-    if (this.peerConnections.has(peerId)) return;
+    const existingPc = this.peerConnections.get(peerId);
+    if (existingPc) {
+      if (
+        existingPc.connectionState === 'failed' ||
+        existingPc.connectionState === 'closed' ||
+        existingPc.iceConnectionState === 'failed' ||
+        existingPc.iceConnectionState === 'closed'
+      ) {
+        this.cleanupWebRTCPeer(peerId);
+      } else {
+        return;
+      }
+    }
 
     try {
       const pc = new RTCPeerConnection({
         iceServers: [
           { urls: 'stun:stun.l.google.com:19302' },
           { urls: 'stun:stun1.l.google.com:19302' },
-          { urls: 'stun:stun2.l.google.com:19302' },
           { urls: 'stun:stun.cloudflare.com:3478' },
-          { urls: 'stun:stun.services.mozilla.com:3478' },
-          { urls: 'stun:stun.nextcloud.com:443' },
-          { urls: 'stun:openrelay.metered.ca:80' },
         ],
-        iceCandidatePoolSize: 6,
+        iceCandidatePoolSize: 2,
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require',
       });
@@ -1892,13 +2062,22 @@ export class PeerDropManager {
   public destroy() {
     this.isDestroyed = true;
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.wsConnectTimer) {
+      clearTimeout(this.wsConnectTimer);
+      this.wsConnectTimer = null;
+    }
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
     }
     this.stopWebSocketPing();
 
     if (typeof window !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+      window.removeEventListener('focus', this.handleVisibilityChange);
       window.removeEventListener('online', this.handleOnline);
       window.removeEventListener('beforeunload', this.handleBeforeUnload);
       window.removeEventListener('pagehide', this.handleBeforeUnload);
