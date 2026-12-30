@@ -155,17 +155,17 @@ function generateDeterministicLanIp(id: string): string {
   return `192.168.1.${host}`;
 }
 
-// Periodic cleanup of stale peers (15s timeout for peers without active WS or polling)
+// Periodic cleanup of stale peers (5.5s timeout for peers without active WS or polling)
 setInterval(() => {
   const now = Date.now();
   for (const [peerId, entry] of registry.entries()) {
-    // If peer has an open WS, update lastSeen and keep alive
-    if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+    // Only keep alive automatically if peer has an open AND verified-alive WebSocket
+    if (entry.ws && entry.ws.readyState === WebSocket.OPEN && (entry.ws as any).isAlive !== false) {
       entry.lastSeen = now;
       continue;
     }
-    // If peer has no active WS and hasn't polled in 15 seconds, remove it
-    if (now - entry.lastSeen > 15000) {
+    // If peer has no active alive WS and hasn't polled/pinged in 5.5 seconds, remove it
+    if (now - entry.lastSeen > 5500) {
       registry.delete(peerId);
       broadcastToRoom(entry.roomId, peerId, {
         type: 'peer-left',
@@ -173,7 +173,7 @@ setInterval(() => {
       });
     }
   }
-}, 3000);
+}, 1500);
 
 // Helper: Remove any existing stale duplicate entries for this device
 function cleanDuplicatesForPeer(_peer: PeerMetadata, _currentPeerId: string, _currentRoomId: string) {
@@ -420,10 +420,15 @@ app.post('/api/peers/pair', (req, res) => {
   return res.status(404).json({ error: 'Pair code not found' });
 });
 
-// Server-side WebSocket heartbeat to detect silently dropped proxy/mobile sockets immediately
+// Server-side WebSocket heartbeat (4s) to detect silently dropped proxy/mobile sockets promptly
 setInterval(() => {
   for (const client of wss.clients) {
     if ((client as any).isAlive === false) {
+      for (const entry of registry.values()) {
+        if (entry.ws === client) {
+          entry.ws = null;
+        }
+      }
       try {
         client.terminate();
       } catch {}
@@ -434,7 +439,7 @@ setInterval(() => {
       client.ping();
     } catch {}
   }
-}, 10000);
+}, 4000);
 
 // WebSocket Signaling & Discovery Handler
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
@@ -637,18 +642,18 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
       // Only clear entry.ws if this closing socket is still the active socket for this peer
       if (entry && entry.ws === ws) {
         entry.ws = null;
-        // Fast 6-second departure timer so dead tabs don't linger on radar
+        // Fast 2.5-second departure timer so closed/disconnected devices vanish promptly from radar
         const closingPeerId = currentPeerId;
         setTimeout(() => {
           const check = registry.get(closingPeerId);
-          if (check && (!check.ws || check.ws.readyState !== WebSocket.OPEN) && Date.now() - check.lastSeen > 6000) {
+          if (check && (!check.ws || check.ws.readyState !== WebSocket.OPEN) && Date.now() - check.lastSeen > 2500) {
             registry.delete(closingPeerId);
             broadcastToRoom(check.roomId, closingPeerId, {
               type: 'peer-left',
               peerId: closingPeerId
             });
           }
-        }, 6000);
+        }, 2500);
       }
     }
   });

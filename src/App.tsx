@@ -7,7 +7,9 @@ import {
   FolderDown,
   RotateCw,
   Link2,
-  Send
+  Send,
+  Image as ImageIcon,
+  X
 } from 'lucide-react';
 import { PeerDevice, FileTransfer, DeviceType, ReceiveSaveMode } from './types';
 import {
@@ -33,9 +35,16 @@ import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { formatBytes } from './utils/format';
 import {
   getActiveTransferDestination,
+  getExtensionDestination,
   saveTransferFile,
   clearActiveTransferDestination,
   saveFileToDefaultDownloads,
+  enqueueAutoDownload,
+  isImageFile,
+  isIOSDevice,
+  isMobileOrTabletDevice,
+  isWebShareSupported,
+  shareMultipleFilesViaNativeSheet,
 } from './utils/fileSaver';
 
 export default function App() {
@@ -65,11 +74,11 @@ export default function App() {
       deviceKeepAlive.enableKeepAlive();
     } else {
       deviceKeepAlive.disableKeepAlive();
-      // When transfer batch finishes, reset active destination after 90s so next batch can prompt again if needed
+      // Keep transfer & per-extension destinations active for 15 minutes after batch ends so follow-up files don't re-prompt
       if (transfers.length > 0) {
         const timer = setTimeout(() => {
           clearActiveTransferDestination();
-        }, 90000);
+        }, 15 * 60 * 1000);
         return () => clearTimeout(timer);
       }
     }
@@ -180,6 +189,8 @@ export default function App() {
 
   const [isReceiveSaveModalOpen, setIsReceiveSaveModalOpen] = useState<boolean>(false);
   const [pendingSaveTransfers, setPendingSaveTransfers] = useState<FileTransfer[]>([]);
+  const [pendingGalleryPhotos, setPendingGalleryPhotos] = useState<FileTransfer[]>([]);
+  const [isSavingToGallery, setIsSavingToGallery] = useState<boolean>(false);
 
   const managerRef = useRef<PeerDropManager | null>(null);
 
@@ -224,11 +235,41 @@ export default function App() {
             return;
           }
 
-          // 1. If set to automatic downloads ("AUTO POBRANE"), save directly to default Downloads
+          // 1. Auto-save ALL received image files (jpg, jpeg, png, webp, heic, gif, raw, etc.)
+          // - On smartphones/tablets (Android/iOS): auto-save to Gallery/Downloads (+ 1-tap Apple Photos batch save on iOS)
+          // - On computers (Windows/macOS/Linux): auto-save directly to Downloads folder
+          if (isImageFile(completedTransfer.fileName, completedTransfer.fileType)) {
+            const source = completedTransfer.blob || completedTransfer.blobUrl;
+            const onMobile = isMobileOrTabletDevice();
+            const onIOS = isIOSDevice();
+
+            if (source) {
+              enqueueAutoDownload(source, completedTransfer.fileName, completedTransfer.fileType);
+              if (onIOS && isWebShareSupported()) {
+                setPendingGalleryPhotos((prev) => {
+                  if (prev.some((t) => t.id === completedTransfer.id)) return prev;
+                  return [...prev, completedTransfer];
+                });
+              }
+            }
+
+            const autoLocation = onIOS
+              ? 'Pobrane (Pliki) · Zapisz w Zdjęciach'
+              : onMobile
+              ? 'Galeria zdjęć (Pobrane)'
+              : 'Folder Pobrane (Automatycznie)';
+
+            setTransfers((prev) =>
+              prev.map((t) => (t.id === completedTransfer.id ? { ...t, savedLocation: autoLocation } : t))
+            );
+            return;
+          }
+
+          // 2. If set to automatic downloads ("AUTO POBRANE"), save non-image files directly to default Downloads
           if (receiveSaveModeRef.current === 'auto_downloads') {
             const source = completedTransfer.blob || completedTransfer.blobUrl;
             if (source) {
-              saveFileToDefaultDownloads(source, completedTransfer.fileName);
+              enqueueAutoDownload(source, completedTransfer.fileName, completedTransfer.fileType);
             }
             setTransfers((prev) =>
               prev.map((t) => (t.id === completedTransfer.id ? { ...t, savedLocation: 'Folder Pobrane' } : t))
@@ -236,14 +277,16 @@ export default function App() {
             return;
           }
 
-          // 2. If set to choice where to save ("WYBÓR ZAPISU"):
-          // Check if destination was already chosen for this transfer session:
-          const activeDest = getActiveTransferDestination();
+          // 3. If set to choice where to save ("WYBÓR ZAPISU"):
+          // Check if destination was already chosen for this file extension or transfer session:
+          const activeDest =
+            getExtensionDestination(completedTransfer.fileName, completedTransfer.peerId) ||
+            getActiveTransferDestination(completedTransfer.peerId);
           if (activeDest) {
-            // Save this file automatically to the chosen destination!
+            // Save this file automatically to the chosen destination without prompting again!
             const source = completedTransfer.blob || completedTransfer.blobUrl;
             if (source) {
-              saveTransferFile(activeDest, source, completedTransfer.fileName).then((res) => {
+              saveTransferFile(activeDest, source, completedTransfer.fileName, completedTransfer.fileType).then((res) => {
                 if (res.success) {
                   setTransfers((prev) =>
                     prev.map((t) => (t.id === completedTransfer.id ? { ...t, savedLocation: res.location } : t))
@@ -711,7 +754,32 @@ export default function App() {
 
   const handleClearCompleted = () => {
     clearActiveTransferDestination();
+    setPendingGalleryPhotos([]);
     setTransfers((prev) => prev.filter((t) => t.status === 'transferring' || t.status === 'encrypting' || t.status === 'decrypting'));
+  };
+
+  const handleSaveBatchToGallery = async () => {
+    if (pendingGalleryPhotos.length === 0 || isSavingToGallery) return;
+    setIsSavingToGallery(true);
+    try {
+      const items = pendingGalleryPhotos
+        .filter((t) => t.blob || t.blobUrl)
+        .map((t) => ({
+          blobOrUrl: (t.blob || t.blobUrl)!,
+          fileName: t.fileName,
+          fileType: t.fileType,
+        }));
+      const ok = await shareMultipleFilesViaNativeSheet(items);
+      if (ok) {
+        const ids = new Set(pendingGalleryPhotos.map((t) => t.id));
+        setTransfers((prev) =>
+          prev.map((t) => (ids.has(t.id) ? { ...t, savedLocation: 'Galeria zdjęć' } : t))
+        );
+        setPendingGalleryPhotos([]);
+      }
+    } finally {
+      setIsSavingToGallery(false);
+    }
   };
 
   const activeTransfers = transfers.filter(
@@ -954,6 +1022,43 @@ export default function App() {
           );
         }}
       />
+
+      {/* iOS Photo Gallery Batch Save Bar (Apple iOS requires 1 tap to write photos into Apple Photos library) */}
+      {pendingGalleryPhotos.length > 0 && (
+        <div className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 sm:max-w-sm rounded-2xl bg-slate-900/95 border border-cyan-500/50 p-3.5 shadow-2xl shadow-cyan-500/20 backdrop-blur-md flex items-center justify-between gap-3 mb-[env(safe-area-inset-bottom,0px)]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
+              <ImageIcon className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-white truncate">
+                Odebrano {pendingGalleryPhotos.length} {pendingGalleryPhotos.length === 1 ? 'zdjęcie' : pendingGalleryPhotos.length < 5 ? 'zdjęcia' : 'zdjęć'}
+              </div>
+              <div className="text-[11px] text-slate-400 truncate">
+                Kliknij, aby dodać do Galerii (Zdjęcia)
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleSaveBatchToGallery}
+              disabled={isSavingToGallery}
+              className="px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition-all cursor-pointer active:scale-95 whitespace-nowrap"
+            >
+              {isSavingToGallery ? 'Otwieranie...' : 'Do Galerii'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingGalleryPhotos([])}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+              title="Zamknij"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Offline PWA Indicator */}
       {!isOnline && (

@@ -555,6 +555,7 @@ export class PeerDropManager {
   private wsConnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private peerMissedPolls: Map<string, number> = new Map();
+  private broadcastPeerTimestamps: Map<string, number> = new Map();
   private isDestroyed = false;
   private reconnectAttempts = 0;
   private pollIntervalMs = 300;
@@ -608,6 +609,7 @@ export class PeerDropManager {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: 'leave', peerId: this.localPeer.id }));
       }
+      this.broadcastMessage({ type: 'peer-left', peerId: this.localPeer.id });
     } catch {}
   };
 
@@ -755,8 +757,8 @@ export class PeerDropManager {
         this.callbacks.onConnectionStatusChange('connected');
         this.joinWebSocketRoom();
         this.startWebSocketPing();
-        // WebSocket is live and verified; back off HTTP polling to lightweight backup
-        this.setHttpPollRate(3500);
+        // Keep frequent 1.2s backup polling even when WS is open so disappeared devices are pruned quickly
+        this.setHttpPollRate(1200);
       };
 
       wsInstance.onmessage = (event) => {
@@ -826,8 +828,8 @@ export class PeerDropManager {
     this.pingTimer = setInterval(() => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
-      // Detect silently dead half-open WebSocket connections quickly (10s without pong/message)
-      if (Date.now() - this.lastPongAt > 10000) {
+      // Detect silently dead half-open WebSocket connections quickly (7s without pong/message)
+      if (Date.now() - this.lastPongAt > 7000) {
         try {
           this.ws.close();
         } catch {}
@@ -841,7 +843,7 @@ export class PeerDropManager {
           this.ws.close();
         } catch {}
       }
-    }, 4000);
+    }, 3000);
   }
 
   private stopWebSocketPing() {
@@ -924,7 +926,7 @@ export class PeerDropManager {
   private startHttpPolling() {
     if (this.isDestroyed) return;
     const isWsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
-    this.pollIntervalMs = isWsOpen ? 3500 : 300;
+    this.pollIntervalMs = isWsOpen ? 1200 : 300;
     // Single clean initial join + sequential non-overlapping poll chain
     this.joinHttpRoom();
     this.scheduleNextPoll(250);
@@ -935,7 +937,7 @@ export class PeerDropManager {
 
     this.isPollingInFlight = true;
     const abortCtrl = new AbortController();
-    const timeoutId = setTimeout(() => abortCtrl.abort(), 7000);
+    const timeoutId = setTimeout(() => abortCtrl.abort(), 6000);
 
     try {
       const url = `/api/peers/poll?peerId=${encodeURIComponent(this.localPeer.id)}&roomId=${encodeURIComponent(this.activeRoomId)}&_t=${Date.now()}`;
@@ -970,17 +972,20 @@ export class PeerDropManager {
         // Add / update new peers cleanly without duplication
         for (const p of data.peers) {
           if (this.upsertPeer(p)) {
+            this.peerMissedPolls.set(p.id, 0);
             this.setupWebRTCPeer(p.id, true);
             changed = true;
           }
         }
 
-        // Clean up departed peers (10 missed polls buffer against lock/sleep/lag)
+        // Remove unavailable peers rapidly after 2 missed server snapshots (~1.2-2.4s)
         for (const id of Array.from(this.peers.keys())) {
           if (!activeIds.has(id)) {
+            const bcSeenAt = this.broadcastPeerTimestamps.get(id) || 0;
+            if (Date.now() - bcSeenAt < 3000) continue;
             const misses = (this.peerMissedPolls.get(id) || 0) + 1;
             this.peerMissedPolls.set(id, misses);
-            if (misses >= 10) {
+            if (misses >= 2) {
               this.removePeer(id);
               changed = true;
             }
@@ -995,7 +1000,7 @@ export class PeerDropManager {
       }
     } catch {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        if (Date.now() - this.lastSuccessfulHttpAt > 15000) {
+        if (Date.now() - this.lastSuccessfulHttpAt > 12000) {
           this.callbacks.onConnectionStatusChange('connecting');
         }
       }
@@ -1012,7 +1017,7 @@ export class PeerDropManager {
     const isWsHealthy =
       this.ws &&
       this.ws.readyState === WebSocket.OPEN &&
-      Date.now() - this.lastPongAt <= 10000;
+      Date.now() - this.lastPongAt <= 7000;
 
     if (!isWsHealthy) {
       if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -1043,15 +1048,27 @@ export class PeerDropManager {
       }
     } else if (msg.type === 'room-peers') {
       const peersList: PeerDevice[] = msg.peers || [];
+      const activeIds = new Set(peersList.map((p) => p.id));
       for (const p of peersList) {
         if (this.upsertPeer(p)) {
+          this.peerMissedPolls.set(p.id, 0);
           this.setupWebRTCPeer(p.id, true);
+        }
+      }
+      // Immediately prune peers no longer present on the server snapshot (unless seen locally via BroadcastChannel)
+      for (const id of Array.from(this.peers.keys())) {
+        if (!activeIds.has(id)) {
+          const bcSeenAt = this.broadcastPeerTimestamps.get(id) || 0;
+          if (Date.now() - bcSeenAt >= 3000) {
+            this.removePeer(id);
+          }
         }
       }
       this.triggerPeersUpdate();
     } else if (msg.type === 'peer-joined') {
       const p: PeerDevice = msg.peer;
       if (p && this.upsertPeer(p)) {
+        this.peerMissedPolls.set(p.id, 0);
         this.setupWebRTCPeer(p.id, false);
         this.triggerPeersUpdate();
       }
@@ -1105,7 +1122,11 @@ export class PeerDropManager {
 
     if (data.type === 'peer-announce') {
       const p: PeerDevice = data.peer;
+      if (p && p.id) {
+        this.broadcastPeerTimestamps.set(p.id, Date.now());
+      }
       if (p && this.upsertPeer(p)) {
+        this.peerMissedPolls.set(p.id, 0);
         this.triggerPeersUpdate();
         // Reply so sender discovers us too
         if (data.reply !== false) {
@@ -1117,6 +1138,10 @@ export class PeerDropManager {
           });
         }
       }
+    } else if (data.type === 'peer-left' && data.peerId) {
+      this.broadcastPeerTimestamps.delete(data.peerId);
+      this.removePeer(data.peerId);
+      this.triggerPeersUpdate();
     } else if (data.type === 'broadcast-chunk' && data.toPeerId === this.localPeer.id) {
       this.handleIncomingChunk(data.fromPeerId, data.meta, data.data);
     } else if (data.type === 'transfer-ack' && data.toPeerId === this.localPeer.id) {

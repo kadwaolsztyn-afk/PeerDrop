@@ -22,17 +22,66 @@ export function isAndroidDevice(): boolean {
   return /Android/i.test(navigator.userAgent);
 }
 
+export function isIOSDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /iPhone|iPad|iPod/i.test(ua) || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua));
+}
+
+export function isMobileOrTabletDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return isAndroidDevice() || isIOSDevice() || /webOS|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+}
+
 export function isWebShareSupported(): boolean {
   return typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
 }
 
+const IMAGE_EXTENSIONS = new Set([
+  'jpg',
+  'jpeg',
+  'jpe',
+  'jfif',
+  'png',
+  'webp',
+  'gif',
+  'heic',
+  'heif',
+  'avif',
+  'bmp',
+  'dib',
+  'svg',
+  'tiff',
+  'tif',
+  'ico',
+  'raw',
+  'dng',
+  'cr2',
+  'cr3',
+  'nef',
+  'arw',
+  'orf',
+  'rw2',
+]);
+
 const EXT_TO_MIME: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
+  jpe: 'image/jpeg',
+  jfif: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
   gif: 'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  dib: 'image/bmp',
   svg: 'image/svg+xml',
+  tiff: 'image/tiff',
+  tif: 'image/tiff',
+  ico: 'image/x-icon',
+  dng: 'image/x-adobe-dng',
   mp4: 'video/mp4',
   mkv: 'video/x-matroska',
   webm: 'video/webm',
@@ -54,32 +103,58 @@ const EXT_TO_MIME: Record<string, string> = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 };
 
+export function isImageFile(fileName: string, fileType?: string): boolean {
+  if (fileType && fileType.toLowerCase().startsWith('image/')) {
+    return true;
+  }
+  const ext = fileName.split('.').pop()?.toLowerCase() || '';
+  return IMAGE_EXTENSIONS.has(ext);
+}
+
 export function getMimeTypeForFileName(fileName: string, fallbackMime = 'application/octet-stream'): string {
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
-  return EXT_TO_MIME[ext] || fallbackMime;
+  if (EXT_TO_MIME[ext]) return EXT_TO_MIME[ext];
+  if (IMAGE_EXTENSIONS.has(ext)) return `image/${ext}`;
+  return fallbackMime;
 }
 
 /**
- * Share file directly using native Android/iOS share sheet (Save to Drive, Files, Gallery, WhatsApp, etc.)
+ * Share file directly using native Android/iOS share sheet (Save to Photos/Gallery, Drive, Files, etc.)
  */
-export async function shareFileViaNativeSheet(blobOrUrl: Blob | string, fileName: string): Promise<boolean> {
-  if (!isWebShareSupported()) return false;
+export async function shareFileViaNativeSheet(blobOrUrl: Blob | string, fileName: string, fileType?: string): Promise<boolean> {
+  return shareMultipleFilesViaNativeSheet([{ blobOrUrl, fileName, fileType }]);
+}
+
+/**
+ * Share one or more files at once using native iOS/Android share sheet (allows "Save X Images" to Apple Photos)
+ */
+export async function shareMultipleFilesViaNativeSheet(
+  items: Array<{ blobOrUrl: Blob | string; fileName: string; fileType?: string }>
+): Promise<boolean> {
+  if (!isWebShareSupported() || items.length === 0) return false;
   try {
-    let blob: Blob;
-    if (typeof blobOrUrl === 'string') {
-      const res = await fetch(blobOrUrl);
-      blob = await res.blob();
-    } else {
-      blob = blobOrUrl;
+    const files: File[] = [];
+    for (const item of items) {
+      let blob: Blob;
+      if (typeof item.blobOrUrl === 'string') {
+        const res = await fetch(item.blobOrUrl);
+        blob = await res.blob();
+      } else {
+        blob = item.blobOrUrl;
+      }
+
+      const rawMime = item.fileType || blob.type;
+      const mime =
+        rawMime && rawMime !== 'application/octet-stream'
+          ? rawMime
+          : getMimeTypeForFileName(item.fileName);
+      files.push(new File([blob], item.fileName, { type: mime }));
     }
 
-    const mime = blob.type && blob.type !== 'application/octet-stream' ? blob.type : getMimeTypeForFileName(fileName);
-    const file = new File([blob], fileName, { type: mime });
-
-    if (navigator.canShare({ files: [file] })) {
+    if (navigator.canShare({ files })) {
       await navigator.share({
-        files: [file],
-        title: fileName,
+        files,
+        title: files.length === 1 ? files[0].name : `${files.length} zdjęć z PeerDrop`,
       });
       return true;
     }
@@ -99,12 +174,53 @@ export interface ActiveTransferDestination {
   createdAt: number;
 }
 
-// Active destination directory memory for current transfer session
+// Active destination directory memory for current transfer session & per-extension rules
 let activeDestination: ActiveTransferDestination | null = null;
 let activeTransferDirHandle: FileSystemDirectoryHandle | null = null;
 let activeTransferDirName: string | null = null;
 let activeTransferPeerId: string | null = null;
 let lastTransferActionTimestamp = 0;
+const extensionDestinations = new Map<string, ActiveTransferDestination>();
+
+export function getFileExtension(fileName: string): string {
+  const clean = fileName.trim();
+  const lastDot = clean.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === clean.length - 1) return '';
+  return clean.slice(lastDot + 1).toLowerCase();
+}
+
+function getExtKey(ext: string, peerId?: string): string {
+  const cleanExt = ext.toLowerCase().trim() || '__no_ext__';
+  return `${peerId || 'any'}::${cleanExt}`;
+}
+
+export function setExtensionDestination(
+  fileNameOrExt: string,
+  dest: ActiveTransferDestination,
+  peerId?: string
+): void {
+  const ext = fileNameOrExt.includes('.') ? getFileExtension(fileNameOrExt) : fileNameOrExt.toLowerCase().trim();
+  const entry: ActiveTransferDestination = { ...dest, createdAt: Date.now() };
+  extensionDestinations.set(getExtKey(ext, peerId), entry);
+  extensionDestinations.set(getExtKey(ext, 'any'), entry);
+  lastTransferActionTimestamp = Date.now();
+}
+
+export function getExtensionDestination(
+  fileNameOrExt: string,
+  peerId?: string
+): ActiveTransferDestination | null {
+  if (lastTransferActionTimestamp && Date.now() - lastTransferActionTimestamp > 30 * 60 * 1000) {
+    clearActiveTransferDestination();
+    return null;
+  }
+  const ext = fileNameOrExt.includes('.') ? getFileExtension(fileNameOrExt) : fileNameOrExt.toLowerCase().trim();
+  return (
+    extensionDestinations.get(getExtKey(ext, peerId)) ||
+    extensionDestinations.get(getExtKey(ext, 'any')) ||
+    null
+  );
+}
 
 export function setActiveTransferDestination(dest: ActiveTransferDestination): void {
   activeDestination = dest;
@@ -137,6 +253,7 @@ export function clearActiveTransferDestination(): void {
   activeTransferDirHandle = null;
   activeTransferDirName = null;
   activeTransferPeerId = null;
+  extensionDestinations.clear();
   try {
     sessionStorage.removeItem('peerdrop_active_dest_type');
     sessionStorage.removeItem('peerdrop_active_dir_name');
@@ -148,7 +265,8 @@ export function clearActiveTransferDestination(): void {
 export async function saveTransferFile(
   dest: ActiveTransferDestination,
   blobOrUrl: Blob | string,
-  fileName: string
+  fileName: string,
+  fileType?: string
 ): Promise<{ success: boolean; location: string }> {
   lastTransferActionTimestamp = Date.now();
   const safeName = fileName.trim() || 'plik';
@@ -164,9 +282,9 @@ export async function saveTransferFile(
     const res = await saveFileToDirectory(dest.handle, blob, safeName);
     return { success: res.success, location: dest.name };
   } else {
-    // Default Downloads
-    saveFileToDefaultDownloads(blobOrUrl, safeName);
-    return { success: true, location: 'Folder Pobrane' };
+    // Default Downloads (queued so multi-file transfers never drop)
+    enqueueAutoDownload(blobOrUrl, safeName, fileType);
+    return { success: true, location: dest.name || 'Folder Pobrane' };
   }
 }
 
@@ -365,10 +483,38 @@ export async function saveFileWithCustomDestination({
   return { success: true, method: 'fallback' };
 }
 
+// Sequential auto-download queue so multi-photo transfers never get throttled/dropped by mobile or desktop browsers
+const autoDownloadQueue: Array<{ blobOrUrl: Blob | string; fileName: string; fileType?: string }> = [];
+let isProcessingAutoDownloadQueue = false;
+
+export function enqueueAutoDownload(blobOrUrl: Blob | string, fileName: string, fileType?: string): void {
+  autoDownloadQueue.push({ blobOrUrl, fileName, fileType });
+  if (!isProcessingAutoDownloadQueue) {
+    processAutoDownloadQueue();
+  }
+}
+
+async function processAutoDownloadQueue(): Promise<void> {
+  isProcessingAutoDownloadQueue = true;
+  const delayMs = isMobileOrTabletDevice() ? 650 : 250;
+
+  while (autoDownloadQueue.length > 0) {
+    const item = autoDownloadQueue.shift();
+    if (item) {
+      saveFileToDefaultDownloads(item.blobOrUrl, item.fileName, item.fileType);
+      if (autoDownloadQueue.length > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+
+  isProcessingAutoDownloadQueue = false;
+}
+
 /**
  * Downloads file to browser default Downloads folder via temporary <a> tag
  */
-export function saveFileToDefaultDownloads(blobOrUrl: Blob | string, fileName: string): void {
+export function saveFileToDefaultDownloads(blobOrUrl: Blob | string, fileName: string, fileType?: string): void {
   let url = '';
   let shouldRevoke = false;
   const safeName = fileName.trim() || 'pobrany_plik';
@@ -376,9 +522,9 @@ export function saveFileToDefaultDownloads(blobOrUrl: Blob | string, fileName: s
   if (typeof blobOrUrl === 'string') {
     url = blobOrUrl;
   } else {
-    // Ensure blob has a valid MIME type matching its extension for Android Downloads & Gallery recognition
+    // Ensure blob has a valid MIME type matching its extension for Android/iOS Gallery & Downloads recognition
     let finalBlob = blobOrUrl;
-    const properMime = getMimeTypeForFileName(safeName);
+    const properMime = getMimeTypeForFileName(safeName, fileType || 'application/octet-stream');
     if ((!blobOrUrl.type || blobOrUrl.type === 'application/octet-stream') && properMime !== 'application/octet-stream') {
       finalBlob = new Blob([blobOrUrl], { type: properMime });
     }

@@ -37,7 +37,13 @@ import {
   getActiveTransferDestination,
   clearActiveTransferDestination,
   isWebShareSupported,
-  shareFileViaNativeSheet
+  shareFileViaNativeSheet,
+  isImageFile,
+  isMobileOrTabletDevice,
+  getFileExtension,
+  setExtensionDestination,
+  setActiveTransferDestination,
+  enqueueAutoDownload
 } from '../utils/fileSaver';
 
 interface TransferDashboardProps {
@@ -118,10 +124,22 @@ export function TransferDashboard({
   };
 
   const handleSaveAs = async (tx: FileTransfer) => {
+    const ext = getFileExtension(tx.fileName);
+
     // If Directory Picker is supported, prompt destination folder once and save all sibling files from this transfer!
     const dirRes = await promptDirectoryDestination(tx.peerId);
     if (dirRes.success) {
+      const dirDest = {
+        type: 'directory' as const,
+        handle: dirRes.handle,
+        name: dirRes.name,
+        peerId: tx.peerId,
+        createdAt: Date.now(),
+      };
       setTransferDestinationDirectory(dirRes.handle, tx.peerId);
+      setActiveTransferDestination(dirDest);
+      setExtensionDestination(tx.fileName, dirDest, tx.peerId);
+
       const blob = await getBlob(tx);
       if (blob) {
         await saveFileToDirectory(dirRes.handle, blob, tx.fileName);
@@ -131,7 +149,7 @@ export function TransferDashboard({
         [tx.id]: `Zapisano w ${dirRes.name}`,
       }));
 
-      // Rule: Save all remaining completed receive files from the same transfer in the exact same location!
+      // Save all remaining completed receive files from the same transfer in the exact same location!
       const siblingTransfers = transfers.filter(
         (t) =>
           t.direction === 'receive' &&
@@ -141,6 +159,7 @@ export function TransferDashboard({
       );
 
       for (const sibling of siblingTransfers) {
+        setExtensionDestination(sibling.fileName, dirDest, tx.peerId);
         const sBlob = await getBlob(sibling);
         if (sBlob) {
           await saveFileToDirectory(dirRes.handle, sBlob, sibling.fileName);
@@ -165,16 +184,41 @@ export function TransferDashboard({
           ...prev,
           [tx.id]: res.method === 'picker' ? 'Zapisano w folderze' : 'Pobrano'
         }));
+        if (res.method === 'fallback') {
+          const downloadsDest = {
+            type: 'downloads' as const,
+            name: 'Folder Pobrane',
+            peerId: tx.peerId,
+            createdAt: Date.now(),
+          };
+          setExtensionDestination(tx.fileName, downloadsDest, tx.peerId);
+          // Automatically save all sibling files of the same extension to Downloads without asking separately
+          const sameExtSiblings = transfers.filter(
+            (t) =>
+              t.direction === 'receive' &&
+              t.status === 'completed' &&
+              t.id !== tx.id &&
+              (!tx.peerId || t.peerId === tx.peerId) &&
+              getFileExtension(t.fileName) === ext
+          );
+          for (const sibling of sameExtSiblings) {
+            const source = sibling.blob || sibling.blobUrl;
+            if (source) {
+              enqueueAutoDownload(source, sibling.fileName, sibling.fileType);
+              setSavedStatus((prev) => ({ ...prev, [sibling.id]: 'Pobrano do Pobranych' }));
+            }
+          }
+        }
       }
     } else if (tx.blobUrl) {
-      saveFileToDefaultDownloads(tx.blobUrl, tx.fileName);
+      enqueueAutoDownload(tx.blobUrl, tx.fileName, tx.fileType);
       setSavedStatus((prev) => ({ ...prev, [tx.id]: 'Pobrano' }));
     }
   };
 
   const handleDownload = async (tx: FileTransfer) => {
     const blob = await getBlob(tx);
-    saveFileToDefaultDownloads(blob || tx.blobUrl!, tx.fileName);
+    saveFileToDefaultDownloads(blob || tx.blobUrl!, tx.fileName, tx.fileType);
     setSavedStatus((prev) => ({ ...prev, [tx.id]: 'Pobrano do Pobranych' }));
   };
 
@@ -187,9 +231,10 @@ export function TransferDashboard({
     const blob = await getBlob(tx);
     const source = blob || tx.blobUrl;
     if (source) {
-      const ok = await shareFileViaNativeSheet(source, tx.fileName);
+      const ok = await shareFileViaNativeSheet(source, tx.fileName, tx.fileType);
       if (ok) {
-        setSavedStatus((prev) => ({ ...prev, [tx.id]: 'Udostępniono w systemie' }));
+        const label = isImageFile(tx.fileName, tx.fileType) ? 'Zapisano w Galerii / Udostępniono' : 'Udostępniono w systemie';
+        setSavedStatus((prev) => ({ ...prev, [tx.id]: label }));
       }
     }
   };
@@ -684,16 +729,24 @@ export function TransferDashboard({
                           <span className="hidden sm:inline">Pobierz</span>
                         </button>
 
-                        {/* Option 3: Android / Native Web Share */}
+                        {/* Option 3: Android / iOS Native Web Share (Save to Gallery on photos) */}
                         {isWebShareSupported() && (
                           <button
                             type="button"
                             onClick={() => handleShare(tx)}
                             className="p-1.5 sm:px-2 sm:py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors flex items-center gap-1.5 font-medium cursor-pointer active:scale-95 text-xs"
-                            title="Udostępnij / Zapisz przez menu Androida (Dysk Google, Pliki, Galeria, WhatsApp)"
+                            title={
+                              isImageFile(tx.fileName, tx.fileType)
+                                ? 'Zapisz bezpośrednio w Galerii zdjęć / Udostępnij'
+                                : 'Udostępnij / Zapisz przez menu systemowe'
+                            }
                           >
                             <Share2 className="w-3.5 h-3.5 text-cyan-400" />
-                            <span className="hidden md:inline">Udostępnij</span>
+                            <span className="hidden md:inline">
+                              {isImageFile(tx.fileName, tx.fileType) && isMobileOrTabletDevice()
+                                ? 'Do Galerii'
+                                : 'Udostępnij'}
+                            </span>
                           </button>
                         )}
 

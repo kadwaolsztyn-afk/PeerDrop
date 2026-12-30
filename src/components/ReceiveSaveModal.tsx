@@ -21,15 +21,18 @@ import { FileTransfer, ReceiveSaveMode } from '../types';
 import { formatBytes } from '../utils/format';
 import {
   saveFileToDefaultDownloads,
+  enqueueAutoDownload,
   isDirectoryPickerSupported,
   promptDirectoryDestination,
   setActiveTransferDestination,
+  setExtensionDestination,
   saveTransferFile,
   getActiveTransferDestination,
   isSubframe,
   isAndroidDevice,
   isWebShareSupported,
-  shareFileViaNativeSheet
+  shareFileViaNativeSheet,
+  shareMultipleFilesViaNativeSheet
 } from '../utils/fileSaver';
 
 interface ReceiveSaveModalProps {
@@ -60,13 +63,17 @@ export function ReceiveSaveModal({
     percent: number;
   } | null>(null);
   const transfersRef = React.useRef(transfers);
+  const prevIsOpenRef = React.useRef(false);
 
   useEffect(() => {
     transfersRef.current = transfers;
   }, [transfers]);
 
   useEffect(() => {
-    if (isOpen) {
+    const justOpened = isOpen && !prevIsOpenRef.current;
+    prevIsOpenRef.current = isOpen;
+
+    if (justOpened) {
       setIsProcessing(false);
       setFeedbackNotice(null);
       setSaveProgress(null);
@@ -124,26 +131,34 @@ export function ReceiveSaveModal({
 
       const newSavedMap: Record<string, string> = { ...savedMap };
       const itemsToSave = transfersRef.current && transfersRef.current.length > 0 ? transfersRef.current : transfers;
-      // On Android Chrome, multi-download requires ~700ms between triggers so browser queue doesn't discard them
-      const downloadDelay = isAndroid ? 700 : 300;
 
       for (let i = 0; i < itemsToSave.length; i++) {
         const tx = itemsToSave[i];
+        setExtensionDestination(tx.fileName, activeDest, tx.peerId || peerId);
+        if (newSavedMap[tx.id]) continue;
+
         setSaveProgress({
           current: i + 1,
           total: itemsToSave.length,
           fileName: tx.fileName,
           percent: Math.round(((i + 1) / itemsToSave.length) * 100),
         });
-        if (tx.blob) {
-          saveFileToDefaultDownloads(tx.blob, tx.fileName);
-        } else if (tx.blobUrl) {
-          saveFileToDefaultDownloads(tx.blobUrl, tx.fileName);
+        const source = tx.blob || tx.blobUrl;
+        if (source) {
+          enqueueAutoDownload(source, tx.fileName, tx.fileType);
         }
         newSavedMap[tx.id] = customLabel;
+      }
 
-        if (i < itemsToSave.length - 1) {
-          await new Promise((r) => setTimeout(r, downloadDelay));
+      // Catch any sibling files that arrived while processing
+      for (const tx of transfersRef.current || []) {
+        setExtensionDestination(tx.fileName, activeDest, tx.peerId || peerId);
+        if (!newSavedMap[tx.id]) {
+          const source = tx.blob || tx.blobUrl;
+          if (source) {
+            enqueueAutoDownload(source, tx.fileName, tx.fileType);
+          }
+          newSavedMap[tx.id] = customLabel;
         }
       }
 
@@ -154,7 +169,7 @@ export function ReceiveSaveModal({
 
       setTimeout(() => {
         onClose();
-      }, 1400);
+      }, 900);
     } catch (err) {
       console.error('Error saving to downloads:', err);
     } finally {
@@ -162,26 +177,31 @@ export function ReceiveSaveModal({
     }
   };
 
-  // Option (Android & Mobile): Share via native Android sheet to Google Drive, Files, WhatsApp, etc.
+  // Option (Android & Mobile): Share all files at once via native sheet (single confirmation)
   const handleShareFiles = async () => {
     setIsProcessing(true);
     try {
       const itemsToSave = transfersRef.current && transfersRef.current.length > 0 ? transfersRef.current : transfers;
-      const newSavedMap: Record<string, string> = { ...savedMap };
-      for (const tx of itemsToSave) {
-        const source = tx.blob || tx.blobUrl;
-        if (source) {
-          const ok = await shareFileViaNativeSheet(source, tx.fileName);
-          if (ok) {
-            newSavedMap[tx.id] = 'Zapisano / Udostępniono';
-          }
+      const shareItems = itemsToSave
+        .filter((tx) => tx.blob || tx.blobUrl)
+        .map((tx) => ({
+          blobOrUrl: (tx.blob || tx.blobUrl)!,
+          fileName: tx.fileName,
+          fileType: tx.fileType,
+        }));
+
+      const ok = await shareMultipleFilesViaNativeSheet(shareItems);
+      if (ok) {
+        const newSavedMap: Record<string, string> = { ...savedMap };
+        for (const tx of itemsToSave) {
+          newSavedMap[tx.id] = 'Zapisano / Udostępniono';
         }
+        setSavedMap(newSavedMap);
+        if (onFilesSaved) {
+          onFilesSaved(newSavedMap);
+        }
+        setTimeout(() => onClose(), 900);
       }
-      setSavedMap(newSavedMap);
-      if (onFilesSaved) {
-        onFilesSaved(newSavedMap);
-      }
-      setTimeout(() => onClose(), 1200);
     } catch (err) {
       console.warn('Share failed:', err);
     } finally {
@@ -212,8 +232,14 @@ export function ReceiveSaveModal({
         const newSavedMap: Record<string, string> = { ...savedMap };
         const itemsToSave = transfersRef.current && transfersRef.current.length > 0 ? transfersRef.current : transfers;
 
+        // Register extension destinations upfront so incoming sibling files auto-save to this folder
+        for (const tx of itemsToSave) {
+          setExtensionDestination(tx.fileName, activeDest, tx.peerId || peerId);
+        }
+
         for (let i = 0; i < itemsToSave.length; i++) {
           const tx = itemsToSave[i];
+          if (newSavedMap[tx.id]) continue;
           setSaveProgress({
             current: i + 1,
             total: itemsToSave.length,
@@ -222,8 +248,20 @@ export function ReceiveSaveModal({
           });
           const source = tx.blob || tx.blobUrl;
           if (source) {
-            const saveRes = await saveTransferFile(activeDest, source, tx.fileName);
+            const saveRes = await saveTransferFile(activeDest, source, tx.fileName, tx.fileType);
             newSavedMap[tx.id] = saveRes.location;
+          }
+        }
+
+        // Also save any sibling files that finished arriving while directory picker was open
+        for (const tx of transfersRef.current || []) {
+          setExtensionDestination(tx.fileName, activeDest, tx.peerId || peerId);
+          if (!newSavedMap[tx.id]) {
+            const source = tx.blob || tx.blobUrl;
+            if (source) {
+              const saveRes = await saveTransferFile(activeDest, source, tx.fileName, tx.fileType);
+              newSavedMap[tx.id] = saveRes.location;
+            }
           }
         }
 
@@ -234,7 +272,7 @@ export function ReceiveSaveModal({
 
         setTimeout(() => {
           onClose();
-        }, 1400);
+        }, 900);
         return;
       }
 
@@ -568,33 +606,33 @@ export function ReceiveSaveModal({
                       {/* Direct single file download button */}
                       <button
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const source = tx.blob || tx.blobUrl;
-                          if (source) {
-                            saveFileToDefaultDownloads(source, tx.fileName);
-                            setSavedMap((prev) => ({ ...prev, [tx.id]: 'Folder Pobrane' }));
-                          }
-                        }}
-                        className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer"
-                        title="Pobierz ten pojedynczy plik"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                      </button>
-
-                      {canShare && (
-                        <button
-                          type="button"
-                          onClick={async (e) => {
+                          onClick={(e) => {
                             e.stopPropagation();
                             const source = tx.blob || tx.blobUrl;
                             if (source) {
-                              const ok = await shareFileViaNativeSheet(source, tx.fileName);
-                              if (ok) {
-                                setSavedMap((prev) => ({ ...prev, [tx.id]: 'Udostępniono' }));
-                              }
+                              saveFileToDefaultDownloads(source, tx.fileName, tx.fileType);
+                              setSavedMap((prev) => ({ ...prev, [tx.id]: 'Folder Pobrane' }));
                             }
                           }}
+                          className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer"
+                          title="Pobierz ten pojedynczy plik"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+
+                        {canShare && (
+                          <button
+                            type="button"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              const source = tx.blob || tx.blobUrl;
+                              if (source) {
+                                const ok = await shareFileViaNativeSheet(source, tx.fileName, tx.fileType);
+                                if (ok) {
+                                  setSavedMap((prev) => ({ ...prev, [tx.id]: 'Udostępniono' }));
+                                }
+                              }
+                            }}
                           className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer"
                           title="Udostępnij przez Androida"
                         >
